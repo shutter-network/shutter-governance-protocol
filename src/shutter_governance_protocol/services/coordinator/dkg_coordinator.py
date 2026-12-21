@@ -257,6 +257,45 @@ def _needs_token(r) -> bool:
     return r.status_code == 401 or (r.status_code == 503 and "keyper not bootstrapped" in r.text)
 
 
+# The statuses a keyper's /aggregate and /publish_decr_share answer with. Anything else
+# a keyper (or a proxy in front of it) puts in the body is never logged as is.
+_KNOWN_STATUSES = frozenset({"submitted", "started", "in_progress", "refused"})
+
+
+def _describe(r) -> str:
+    """A fixed, log-safe label for one keyper's reply, for the coordinator's abandon line.
+
+    Built only from the status code, the "not bootstrapped" marker and a whitelist of
+    body statuses, so a keyper cannot inject text (or a newline) into the coordinator's
+    log, and no response body is copied into it."""
+    if r is None:
+        return "unreachable"
+    code = r.status_code
+    if code == 503 and _needs_token(r):
+        return "not_bootstrapped"
+    if code == 401:
+        return "unauthorized"
+    if code == 409:
+        return "refused"
+    if code >= 400:
+        return f"http_{int(code)}"
+    try:
+        status = r.json().get("status")
+    except Exception:  # noqa: BLE001 (a 2xx without a JSON object body)
+        status = None
+    # Check the type before the set lookup: a list or dict "status" would raise TypeError
+    # (unhashable) here, abort the trigger loop before the later keypers, and end every
+    # poll as "error" before the attempt budget is counted, so the tally never ended.
+    if isinstance(status, str) and status in _KNOWN_STATUSES:
+        return status
+    return "ok" if 200 <= code < 300 else f"http_{int(code)}"
+
+
+def describe_keypers(details: dict[int, str]) -> str:
+    """``{1: "submitted", 2: "not_bootstrapped"}`` → ``"1:submitted,2:not_bootstrapped"``."""
+    return ",".join(f"{i}:{details[i]}" for i in sorted(details)) or "unknown"
+
+
 def _post_keyper(url: str, path: str, election_id: bytes, api_tokens: dict[int, str], i: int,
                  *, rebootstrap=None, timeout: float, op: str | None = None, extra: dict | None = None):
     """POST a coordinator→keyper trigger, recovering from a stale-token 401.
@@ -595,17 +634,21 @@ def _public_reveal(election_id: bytes, url: str, api_tokens, dealer: int, accuse
 
 
 def trigger_decrypt_http(election_id: bytes, keyper_urls: dict[int, str], api_tokens: dict[int, str],
-                         *, rebootstrap=None, timeout: float = 30.0) -> None:
+                         *, rebootstrap=None, timeout: float = 30.0) -> dict[int, str]:
     """Trigger each keyper's /publish_decr_share (keypers self-guard on their preconditions). A ``401`` is
     recovered via ``rebootstrap`` (Option D safety net); other failures are best-effort
-    (the share-count quorum is the real gate and the next poll retries)."""
+    (the share-count quorum is the real gate and the next poll retries). Returns a
+    log-safe label per keyper (``_describe``), used only to name who failed."""
+    details: dict[int, str] = {}
     for i, url in keyper_urls.items():
-        _post_keyper(url, "/publish_decr_share", election_id, api_tokens, i, rebootstrap=rebootstrap, timeout=timeout, op="decrypt")
+        r = _post_keyper(url, "/publish_decr_share", election_id, api_tokens, i, rebootstrap=rebootstrap, timeout=timeout, op="decrypt")
+        details[i] = _describe(r)
+    return details
 
 
 def trigger_aggregate_http(election_id: bytes, keyper_urls: dict[int, str], api_tokens: dict[int, str],
                            *, rebootstrap=None, timeout: float = 10.0,
-                           recompute: bool = False) -> dict[int, str]:
+                           recompute: bool = False, details: dict[int, str] | None = None) -> dict[int, str]:
     """Trigger each keyper's /aggregate and report what each one said.
 
     Each keyper re-derives the same deterministic aggregate from the ordered ballots and
@@ -618,7 +661,13 @@ def trigger_aggregate_http(election_id: bytes, keyper_urls: dict[int, str], api_
     * ``"submitted"``   — that keyper has already contributed
     * ``"started"`` / ``"in_progress"`` — accepted, still computing
     * ``"refused"``     — a precondition failed (409); the keyper self-guarded
-    * ``"failed"``      — unreachable or 5xx
+    * ``"failed"``: unreachable, 5xx, or any other 4xx. That includes a ``401`` or
+      "not bootstrapped" ``503`` that the token re-install did not fix: reading it as
+      accepted kept the whole tally waiting for the phase deadline (6 h) instead of
+      ending within the attempt budget.
+
+    ``details`` (optional) is filled with a log-safe label per keyper (``_describe``),
+    which the coordinator puts in its abandon line.
 
     ``recompute=True`` asks keypers to discard a previous submission and re-derive — the
     coordinator sends it when every keyper reports ``submitted`` yet no quorum formed, since
@@ -635,7 +684,9 @@ def trigger_aggregate_http(election_id: bytes, keyper_urls: dict[int, str], api_
         r = _post_keyper(url, "/aggregate", election_id, api_tokens, i,
                          rebootstrap=rebootstrap, timeout=timeout, op="aggregate",
                          extra={"recompute": True} if recompute else None)
-        if r is None or r.status_code >= 500:
+        if details is not None:
+            details[i] = _describe(r)
+        if r is None or r.status_code >= 500 or (r.status_code >= 400 and r.status_code != 409):
             out[i] = "failed"
         elif r.status_code == 409:
             out[i] = "refused"

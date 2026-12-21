@@ -333,3 +333,93 @@ def test_tally_completes_when_a_keyper_lost_its_saved_tokens_while_another_is_do
     w.stop(3)
     w.restart_without_tokens(2)
     assert _run_to_tally(w, eid, watcher) == [6, 15, 0]
+
+
+# -- issue 8 follow-ups ----------------------------------------------------------------- #
+
+def _drive_until_terminal(w, eid, watcher, max_polls=60):
+    """Vote, then poll until the tally ends either way; return (outcome, polls)."""
+    import time as _t
+
+    w.clock.set(1500)
+    gateway.submit_ballot(w.dl, eid, w.voter_ballot(eid, [3, 0, 0], b"\x01" * 32, 2), clock=w.clock, gateway_signer=w.gateway)
+    gateway.submit_ballot(w.dl, eid, w.voter_ballot(eid, [0, 3, 0], b"\x02" * 32, 5), clock=w.clock, gateway_signer=w.gateway)
+    w.clock.set(2500)  # the 6 h tally deadline never passes in these tests
+    outcome = None
+    for n in range(1, max_polls + 1):
+        outcome = watcher.scan_once()[eid.hex()]
+        if outcome in ("tallied", "tally_abandoned"):
+            return outcome, n
+        _t.sleep(0.03)
+    return outcome, max_polls
+
+
+def _abandon_line(caplog) -> str:
+    lines = [r.getMessage() for r in caplog.records if "status=abandoned" in r.getMessage()]
+    assert lines, "no abandon line logged"
+    return lines[0]
+
+
+def test_a_401_that_survives_the_reinstall_ends_within_the_attempt_budget(world, tmp_path, caplog):
+    """Keyper 2 keeps refusing our token (401) and re-installing it fails. That used to be
+    read as "started", so the tally waited for the 6 h deadline. It must now end within
+    the attempt budget, and the abandon line must say what each keyper answered."""
+    from shutter_governance_protocol.services.common.token_store import TokenStore
+
+    w = world
+    eid = w.register()
+    store = TokenStore(tmp_path / "coord-state", 0x1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF)
+    watcher = AutoDKG(w.dl, w.coordinator, clock=w.clock, token_store=store)
+    assert watcher.scan_once()[eid.hex()] == "finalized"
+    w.stop(3)
+    for tokens in watcher._tokens_by_committee.values():
+        tokens[2] = "a-token-keyper-2-never-held"
+    watcher._rebootstrap_one = lambda *a, **k: None  # the re-install cannot fix it
+    caplog.set_level("INFO")
+    outcome, polls = _drive_until_terminal(w, eid, watcher)
+    assert outcome == "tally_abandoned"
+    # The first polls find keyper 1 still computing (not counted), then the budget runs.
+    # Before the fix this was still collecting_aggregate after 60 polls.
+    assert polls <= watcher.max_tally_attempts + 3
+    line = _abandon_line(caplog)
+    assert "reason=unreachable" in line and "keypers=1:submitted,2:unauthorized,3:unreachable" in line
+
+
+def test_abandon_line_names_a_keyper_that_is_not_bootstrapped(world, tmp_path, caplog):
+    """A keyper that lost its tokens answers, so it must not be reported only as
+    "unreachable" next to a keyper that is really down."""
+    from shutter_governance_protocol.services.common.token_store import TokenStore
+
+    w = world
+    eid = w.register()
+    store = TokenStore(tmp_path / "coord-state", 0x1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF)
+    watcher = AutoDKG(w.dl, w.coordinator, clock=w.clock, token_store=store)
+    assert watcher.scan_once()[eid.hex()] == "finalized"
+    w.stop(3)
+    w.restart_without_tokens(2)
+    watcher._rebootstrap_one = lambda *a, **k: None
+    caplog.set_level("INFO")
+    outcome, _ = _drive_until_terminal(w, eid, watcher)
+    assert outcome == "tally_abandoned"
+    assert "keypers=1:submitted,2:not_bootstrapped,3:unreachable" in _abandon_line(caplog)
+
+
+def test_keyper_warns_at_start_when_it_holds_shares_but_no_token(world, caplog):
+    w = world
+    eid = w.register()
+    assert AutoDKG(w.dl, w.coordinator, clock=w.clock).scan_once()[eid.hex()] == "finalized"
+    caplog.set_level("WARNING")
+    w.restart_without_tokens(2)
+    warned = [r.getMessage() for r in caplog.records if "status=not_bootstrapped" in r.getMessage()]
+    assert len(warned) == 1 and "elections=1" in warned[0]
+
+
+def test_a_fresh_keyper_does_not_warn(tmp_path, caplog):
+    """A new keyper has neither shares nor a token yet: that is normal, not a warning."""
+    w = World(tmp_path)
+    try:
+        caplog.set_level("WARNING")
+        w._serve(1, 0).shutdown()
+        assert not [r for r in caplog.records if "status=not_bootstrapped" in r.getMessage()]
+    finally:
+        w.shutdown()
