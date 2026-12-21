@@ -88,6 +88,10 @@ class AutoDKG:
         self._stall_owed: set[str] = set()
         self._tokens_by_committee: dict[tuple, dict] = {}
         self._tally_phase: dict[str, str] = {}  # eid_hex → last-logged tally phase (dedupes per-poll spam)
+        # eid_hex → {keyper index → log-safe label of its last reply} (``coord._describe``).
+        # Only for the abandon line: "unreachable" alone hid a keyper that answered
+        # "not bootstrapped" behind the same word as one that was down.
+        self._keyper_view: dict[str, dict[int, str]] = {}
 
     # -- helpers ------------------------------------------------------------ #
 
@@ -321,15 +325,16 @@ class AutoDKG:
         def _abandon(phase: str, n: int, reason: str) -> str:
             # Mark the persisted flag (result-publisher auth). The coordinator skips the
             # election hereafter (state → TallyStalled); only the admin's retry clears it.
+            keypers = coord.describe_keypers(self._keyper_view.get(eid_hex, {}))
             if self._mark_tally_stalled(election_id):
-                self.log.error("op=tally status=abandoned phase=%s reason=%s election=%s attempts=%d — "
-                               "stalled; admin 'retry' (clearTallyStalled) required to resume",
-                               phase, reason, eid_hex, n)
+                self.log.error("op=tally status=abandoned phase=%s reason=%s election=%s attempts=%d "
+                               "keypers=%s — stalled; admin 'retry' (clearTallyStalled) required to resume",
+                               phase, reason, eid_hex, n, keypers)
             else:
                 self._stall_owed.add(eid_hex)
                 self.log.error("op=tally status=mark_stalled_pending phase=%s reason=%s election=%s "
-                               "attempts=%d — abandoned, but the stalled flag could not be written; "
-                               "retrying the mark next poll", phase, reason, eid_hex, n)
+                               "attempts=%d keypers=%s — abandoned, but the stalled flag could not be "
+                               "written; retrying the mark next poll", phase, reason, eid_hex, n, keypers)
             return "tally_abandoned"
 
         # 1. Aggregate phase — trigger + gate on the canonical (t+1) quorum aggregate.
@@ -337,7 +342,10 @@ class AutoDKG:
         #    never triggered before voting closes.
         if self.dl.get_aggregate(election_id) is None:
             self._tally_transition(eid_hex, "aggregating")
-            statuses = coord.trigger_aggregate_http(election_id, urls, api_tokens, rebootstrap=rebootstrap)
+            details: dict[int, str] = {}
+            statuses = coord.trigger_aggregate_http(election_id, urls, api_tokens, rebootstrap=rebootstrap,
+                                                    details=details)
+            self._keyper_view[eid_hex] = details
             if self.dl.get_aggregate(election_id) is None:  # still no quorum this poll
                 # Three distinct failures, each with its own detector. Counting polls alone
                 # conflated them, and — now that aggregation runs for minutes on a large
@@ -374,10 +382,12 @@ class AutoDKG:
 
         # 2. Decrypt phase — a canonical aggregate exists; trigger decrypt, then finalize.
         self._tally_transition(eid_hex, "decrypting")
-        coord.trigger_decrypt_http(election_id, urls, api_tokens, rebootstrap=rebootstrap)
+        self._keyper_view[eid_hex] = coord.trigger_decrypt_http(election_id, urls, api_tokens,
+                                                                 rebootstrap=rebootstrap) or {}
         result = tally.finalize(self.dl, election_id, self.coordinator, clock=self.clock)
         if result is not None:
             self._done.add(eid_hex)
+            self._keyper_view.pop(eid_hex, None)
             self.log.info("op=tally status=finalized election=%s", eid_hex)
             return "tallied"
         if self._past_tally_deadline(rec):

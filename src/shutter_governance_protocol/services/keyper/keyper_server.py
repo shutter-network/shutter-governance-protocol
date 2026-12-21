@@ -170,6 +170,14 @@ def build_keyper_app(signer, data_layer, trusted_identities, *, clock, state_dir
         "relay_token": tokens.get("relay_token"),  # keyper→coordinator relay bearer (pushed via bootstrap)
         "peers": tokens.get("peers", {}),
     }
+    if completed and installed["api_token"] is None:
+        # Shares without a token: the saved tokens were lost or could not be read (a
+        # partial restore, a damaged file). Every coordinator call is refused with 503
+        # until the coordinator re-installs the token, which it does on its next call,
+        # while /health still answers ok. Say so once, here, so an operator can see it.
+        log.warning("op=startup status=not_bootstrapped elections=%d: key shares loaded but no "
+                    "coordinator token; answering 503 until the coordinator re-installs it",
+                    len(completed))
 
     def _apply_relay_token() -> None:
         # The relay bearer is pushed over /auth/bootstrap (not pre-shared), so point
